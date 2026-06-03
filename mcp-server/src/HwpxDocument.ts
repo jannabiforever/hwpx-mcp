@@ -199,6 +199,15 @@ export class HwpxDocument {
     paragraphId: string;
     text: string;
   }> = [];
+  private _pendingEquationInserts: Array<{
+    sectionIndex: number;
+    afterElementIndex: number;
+    paragraphId: string;
+    equationId: string;
+    script: string;
+    inline: boolean;
+    baseUnit: number;
+  }> = [];
   private _pendingParagraphStyles: Array<{
     sectionIndex: number;
     elementIndex: number;
@@ -542,6 +551,7 @@ export class HwpxDocument {
     this._pendingHangingIndents = [];
     this._pendingTableCellHangingIndents = [];
     this._pendingParagraphInserts = [];
+    this._pendingEquationInserts = [];
     this._pendingParagraphStyles = [];
     this._pendingCharacterStyles = [];
     this._pendingTableRowInserts = [];
@@ -4311,23 +4321,48 @@ export class HwpxDocument {
   // Equation Operations
   // ============================================================
 
-  insertEquation(sectionIndex: number, afterElementIndex: number, script: string): { id: string } | null {
+  /**
+   * Insert an equation as a new paragraph after the given element index.
+   *
+   * @param inline - When true the equation is created in line mode
+   *   (HWPML `lineMode="1"`), letting the script lay out as multiple lines.
+   *   When false (default) it is a single display equation (`lineMode="0"`).
+   */
+  insertEquation(
+    sectionIndex: number,
+    afterElementIndex: number,
+    script: string,
+    inline: boolean = false
+  ): { id: string } | null {
     const section = this._content.sections[sectionIndex];
     if (!section) return null;
 
     this.saveState();
 
     const equationId = Math.random().toString(36).substring(2, 11);
+    const paragraphId = Math.random().toString(36).substring(2, 11);
+    const baseUnit = 1000;
 
     const newEquation: HwpxEquation = {
       id: equationId,
       script,
-      lineMode: false,
-      baseUnit: 1000,
+      lineMode: inline,
+      baseUnit,
     };
 
     const newElement: SectionElement = { type: 'equation', data: newEquation };
     section.elements.splice(afterElementIndex + 1, 0, newElement);
+
+    // Queue XML serialization so the equation is persisted on save().
+    this._pendingEquationInserts.push({
+      sectionIndex,
+      afterElementIndex,
+      paragraphId,
+      equationId,
+      script,
+      inline,
+      baseUnit,
+    });
 
     this.markModified();
     return { id: equationId };
@@ -4657,6 +4692,12 @@ export class HwpxDocument {
     if (this._pendingParagraphInserts && this._pendingParagraphInserts.length > 0) {
       await this.applyParagraphInsertsToXml();
       this._pendingParagraphInserts = [];
+    }
+
+    // Apply equation inserts
+    if (this._pendingEquationInserts && this._pendingEquationInserts.length > 0) {
+      await this.applyEquationInsertsToXml();
+      this._pendingEquationInserts = [];
     }
 
     // Apply table cell updates (preserves original XML structure)
@@ -5566,6 +5607,163 @@ export class HwpxDocument {
 
       this._zip.file(sectionPath, xml);
     }
+  }
+
+  /**
+   * Apply equation inserts to XML.
+   * Each equation is serialized as its own paragraph:
+   *   <hp:p><hp:run><hp:equation>...<hp:script>..</hp:script></hp:equation><hp:t/></hp:run></hp:p>
+   * The equation must live inside <hp:run> inside <hp:p> (same requirement as images).
+   */
+  private async applyEquationInsertsToXml(): Promise<void> {
+    if (!this._zip) return;
+
+    // Group inserts by section
+    const insertsBySection = new Map<number, Array<{
+      afterElementIndex: number;
+      paragraphId: string;
+      equationId: string;
+      script: string;
+      inline: boolean;
+      baseUnit: number;
+    }>>();
+
+    for (const insert of this._pendingEquationInserts) {
+      const sectionInserts = insertsBySection.get(insert.sectionIndex) || [];
+      sectionInserts.push({
+        afterElementIndex: insert.afterElementIndex,
+        paragraphId: insert.paragraphId,
+        equationId: insert.equationId,
+        script: insert.script,
+        inline: insert.inline,
+        baseUnit: insert.baseUnit,
+      });
+      insertsBySection.set(insert.sectionIndex, sectionInserts);
+    }
+
+    // Process each section
+    for (const [sectionIndex, inserts] of insertsBySection) {
+      const sectionPath = `Contents/section${sectionIndex}.xml`;
+      const file = this._zip.file(sectionPath);
+      if (!file) continue;
+
+      let xml = await file.async('string');
+
+      // Sort inserts by afterElementIndex ascending so positions stay valid as XML grows
+      const sortedInserts = [...inserts].sort((a, b) => a.afterElementIndex - b.afterElementIndex);
+
+      for (const insert of sortedInserts) {
+        const equationParagraphXml = this.buildEquationParagraphXml(insert);
+
+        // Find the position to insert (end of the element at afterElementIndex)
+        let insertPosition = -1;
+        let elementCount = -1;
+        let searchPos = 0;
+
+        // Find paragraphs and tables at root level using balanced bracket matching
+        while (searchPos < xml.length) {
+          const nextP = xml.indexOf('<hp:p ', searchPos);
+          const nextTbl = xml.indexOf('<hp:tbl ', searchPos);
+
+          let nextPos = -1;
+          let isTable = false;
+
+          if (nextP !== -1 && (nextTbl === -1 || nextP < nextTbl)) {
+            nextPos = nextP;
+            isTable = false;
+          } else if (nextTbl !== -1) {
+            nextPos = nextTbl;
+            isTable = true;
+          }
+
+          if (nextPos === -1) break;
+
+          // Skip elements nested inside a subList
+          const beforeText = xml.substring(Math.max(0, nextPos - HwpxDocument.NESTED_CHECK_LOOKBACK), nextPos);
+          const subListOpen = beforeText.lastIndexOf('<hp:subList');
+          const subListClose = beforeText.lastIndexOf('</hp:subList>');
+          const isNested = subListOpen > subListClose;
+
+          if (!isNested) {
+            elementCount++;
+
+            const endPos = isTable
+              ? HwpxDocument.findClosingTagPosition(xml, nextPos + 1, '<hp:tbl', '</hp:tbl>')
+              : HwpxDocument.findClosingTagPosition(xml, nextPos + 1, '<hp:p ', '</hp:p>');
+
+            if (endPos === -1) {
+              searchPos = nextPos + HwpxDocument.SEARCH_SKIP_OFFSET;
+              continue;
+            }
+
+            if (elementCount === insert.afterElementIndex) {
+              insertPosition = endPos;
+              break;
+            }
+
+            searchPos = endPos;
+          } else {
+            searchPos = nextPos + HwpxDocument.SEARCH_SKIP_OFFSET;
+          }
+        }
+
+        // afterElementIndex === -1: insert right after the first paragraph (which holds secPr)
+        if (insert.afterElementIndex === -1) {
+          const firstPStart = xml.indexOf('<hp:p');
+          if (firstPStart !== -1) {
+            const firstPEnd = xml.indexOf('</hp:p>', firstPStart);
+            if (firstPEnd !== -1) {
+              insertPosition = firstPEnd + '</hp:p>'.length;
+            }
+          }
+        }
+
+        // Fall back to end of section (before </hs:sec>)
+        if (insertPosition === -1) {
+          const secEnd = xml.lastIndexOf('</hs:sec>');
+          if (secEnd !== -1) {
+            insertPosition = secEnd;
+          }
+        }
+
+        if (insertPosition !== -1) {
+          xml = xml.substring(0, insertPosition) + equationParagraphXml + xml.substring(insertPosition);
+        }
+      }
+
+      this._zip.file(sectionPath, xml);
+    }
+  }
+
+  /**
+   * Build the paragraph XML that wraps a single equation.
+   * Size is estimated from the script length and base unit; Hangul recalculates the
+   * exact size from the script when the equation is opened/edited.
+   */
+  private buildEquationParagraphXml(insert: {
+    paragraphId: string;
+    equationId: string;
+    script: string;
+    inline: boolean;
+    baseUnit: number;
+  }): string {
+    const escapedScript = this.escapeXml(insert.script);
+    const lineMode = insert.inline ? '1' : '0';
+    const baseUnit = insert.baseUnit;
+
+    // Rough size estimate in hwpunit (Hangul reflows on edit).
+    const height = Math.round(baseUnit * 2);
+    const width = Math.max(Math.round(baseUnit * 2), insert.script.length * Math.round(baseUnit * 0.5));
+
+    const equationXml =
+      `<hp:equation id="${insert.equationId}" textColor="#000000" baseUnit="${baseUnit}" textColorAuto="0" lineMode="${lineMode}" version="Equation Version 60" baseLine="85">` +
+      `<hp:sz width="${width}" widthRelTo="ABSOLUTE" height="${height}" heightRelTo="ABSOLUTE" protect="0"/>` +
+      `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>` +
+      `<hp:outMargin left="0" right="0" top="0" bottom="0"/>` +
+      `<hp:script>${escapedScript}</hp:script>` +
+      `</hp:equation>`;
+
+    return `<hp:p id="${insert.paragraphId}" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">${equationXml}<hp:t/></hp:run></hp:p>`;
   }
 
   /**
