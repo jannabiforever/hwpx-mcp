@@ -1708,6 +1708,7 @@ Positioning within cell:
         section_index: { type: 'number', description: 'Section index' },
         after_index: { type: 'number', description: 'Insert after this element index (-1 for beginning)' },
         script: { type: 'string', description: 'Equation script (HWP equation format)' },
+        inline: { type: 'boolean', description: 'Insert as a line-mode (inline) equation (lineMode="1"). Defaults to false (display equation).' },
       },
       required: ['doc_id', 'section_index', 'after_index', 'script'],
     },
@@ -4147,7 +4148,8 @@ Call get_tool_guide with: template, table, image, search, read, create`
         const result = doc.insertEquation(
           args?.section_index as number,
           args?.after_index as number,
-          args?.script as string
+          args?.script as string,
+          (args?.inline as boolean) ?? false
         );
         if (!result) return error('Failed to insert equation');
         return success({ message: 'Equation inserted', id: result.id });

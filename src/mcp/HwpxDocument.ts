@@ -1199,7 +1199,12 @@ export class HwpxDocument {
   // Equation Operations
   // ============================================================
 
-  insertEquation(sectionIndex: number, afterElementIndex: number, script: string): { id: string } | null {
+  insertEquation(
+    sectionIndex: number,
+    afterElementIndex: number,
+    script: string,
+    inline: boolean = false
+  ): { id: string } | null {
     const section = this._content.sections[sectionIndex];
     if (!section) return null;
 
@@ -1210,7 +1215,7 @@ export class HwpxDocument {
     const newEquation: HwpxEquation = {
       id: equationId,
       script,
-      lineMode: false,
+      lineMode: inline,
       baseUnit: 1000,
     };
 
